@@ -3134,6 +3134,14 @@ app.put('/api/bulk/config', async (req, res) => {
 app.post('/api/bulk/upload-images', bulkUpload.array('images', 20), async (req, res) => {
   const tempFiles = (req.files || []).map(f => f.path);
   try {
+    // [Infra-#100 2026-12-14] 그림 파일만 허용 - 2026-11-17 웹셸 업로드 사고 대응
+    const ALLOWED_IMG_EXT = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
+    for (const f of (req.files || [])) {
+      const e = path.extname(f.originalname || '').toLowerCase();
+      if (!ALLOWED_IMG_EXT.includes(e)) {
+        return res.status(400).json({ error: '그림 파일(jpg, jpeg, png, gif, webp)만 올릴 수 있습니다.' });
+      }
+    }
     // FTP 설정 읽기
     const configRows = await query("SELECT `key`, value FROM sync_config WHERE `key` LIKE 'bulk_ftp_%'");
     const cfg = {};
@@ -3160,7 +3168,7 @@ app.post('/api/bulk/upload-images', bulkUpload.array('images', 20), async (req, 
       const timestamp = Date.now();
       for (let i = 0; i < req.files.length; i++) {
         const file = req.files[i];
-        const ext = path.extname(file.originalname).toLowerCase() || '.jpg';
+        const ext = ALLOWED_IMG_EXT.find(x => x === path.extname(file.originalname || '').toLowerCase());
         const remoteName = `bulk_${timestamp}_${String(i + 1).padStart(2, '0')}${ext}`;
         const remotePath = `${ftpPath}/${remoteName}`.replace(/\/+/g, '/');
 
