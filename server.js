@@ -19,6 +19,53 @@ const PORT = process.env.PORT || 3001;
 
 const bulkUpload = multer({ dest: os.tmpdir(), limits: { fileSize: 10 * 1024 * 1024, files: 20 } });
 
+// --- 출입 문(기본 인증) [Infra-#100 2026-12-14] ---
+// 아이디·비번은 .env 의 BLUEFI_GATE_USER / BLUEFI_GATE_PASS. 비어 있으면 전부 거부(열어 두지 않는다).
+// 예외: 리뷰 답글(자체 토큰) · PWA 파일(manifest·sw·icons) · /api/health
+const crypto = require('crypto');
+const GATE_USER = process.env.BLUEFI_GATE_USER || '';
+const GATE_PASS = process.env.BLUEFI_GATE_PASS || '';
+function gateEq(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+function gateCheck(req) {
+  if (!GATE_USER || !GATE_PASS) return false;
+  const m = /^Basic\s+(\S+)$/i.exec(req.headers.authorization || '');
+  if (!m) return false;
+  const dec = Buffer.from(m[1], 'base64').toString('utf8');
+  const i = dec.indexOf(':');
+  if (i < 0) return false;
+  const okUser = gateEq(dec.slice(0, i), GATE_USER);
+  const okPass = gateEq(dec.slice(i + 1), GATE_PASS);
+  return okUser && okPass;
+}
+function gateOpenPath(p) {
+  if (p.includes('..') || p.includes('%')) return false;
+  return p === '/api/health' || p === '/manifest.json' || p === '/sw.js'
+    || p.startsWith('/icons/')
+    || p === '/api/review-reply' || p.startsWith('/api/review-reply/');
+}
+app.use((req, res, next) => {
+  if (gateOpenPath(req.path) || gateCheck(req)) return next();
+  res.set('WWW-Authenticate', 'Basic realm="Bluefi", charset="UTF-8"');
+  res.status(401).type('text/plain; charset=utf-8').send('로그인이 필요합니다.');
+});
+
+// 설정 응답에서 가릴 칸(비번·열쇠·토큰). 값은 DB 에 그대로 두고 응답에서만 가린다.
+const SECRET_CONFIG_KEY = /pass|secret|key|token|pwd/i;
+function maskConfigSecrets(config) {
+  for (const k of Object.keys(config)) {
+    if (!SECRET_CONFIG_KEY.test(k)) continue;
+    const v = config[k];
+    if (!v) { config[k] = ''; continue; }
+    if (String(v).includes('****')) continue;
+    config[k] = '****';
+  }
+  return config;
+}
+
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -711,21 +758,10 @@ app.post('/api/master/import-from-store-a', async (req, res) => {
 
 // --- API Routes ---
 
-// POST /api/deploy - 원격 배포 (git pull + 재���작)
-app.post('/api/deploy', async (req, res) => {
-  const { execSync } = require('child_process');
-  try {
-    const pullResult = execSync('git pull', { encoding: 'utf8', cwd: __dirname, timeout: 30000 }).trim();
-    console.log(`[Deploy] git pull: ${pullResult}`);
-    if (pullResult.includes('Already up to date')) {
-      return res.json({ status: 'no_change', message: pullResult });
-    }
-    res.json({ status: 'updating', message: pullResult });
-    // PM2가 자동 재시작
-    setTimeout(() => process.exit(0), 500);
-  } catch (e) {
-    res.status(500).json({ status: 'error', message: e.message });
-  }
+// POST /api/deploy - 원격 배포 (git pull + 재시작) — 2026-12-14 막음 [Infra-#100]
+// 로그인 없이 git pull·프로그램 종료를 할 수 있던 길이라 닫았다. 배포는 서버에서 직접 한다.
+app.post('/api/deploy', (req, res) => {
+  res.status(503).json({ status: 'disabled', message: '원격 배포는 보안상 막혀 있습니다.' });
 });
 
 // GET /api/health - 헬스체크 (서버 keep-alive용)
@@ -2016,6 +2052,8 @@ app.get('/api/sync/config', async (req, res) => {
     const zSecretKey = process.env.ZIGZAG_SECRET_KEY || config.zigzag_secret_key || '';
     config.zigzag_access_key = zAccessKey ? maskSecret(zAccessKey) : '';
     config.zigzag_secret_key = zSecretKey ? '****' : '';
+    // 나머지 비번·열쇠·토큰 칸(FTP 비번·Gemini·Ollama·VAPID 개인키 등)도 가림 [Infra-#100 2026-12-14]
+    maskConfigSecrets(config);
     res.json(config);
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -2030,6 +2068,8 @@ app.put('/api/sync/config', async (req, res) => {
     try {
       await conn.beginTransaction();
       for (const [k, v] of Object.entries(updates)) {
+        // 가려진 값(****)이 되돌아오면 기존 값 유지 [Infra-#100 2026-12-14]
+        if (SECRET_CONFIG_KEY.test(k) && typeof v === 'string' && v.includes('****')) continue;
         await conn.query(
           'INSERT INTO sync_config (`key`, value, updated_at) VALUES (?, ?, NOW()) ON DUPLICATE KEY UPDATE value = VALUES(value), updated_at = NOW()',
           [k, v]
@@ -2193,13 +2233,18 @@ async function getReviewReplyConfig() {
   };
 }
 
-// 토큰 검증. 토큰이 아직 설정되지 않았으면 셋업 모드로 통과 (최초 설정용).
-// 실패 시 응답을 직접 보내고 null 반환.
+// 토큰 검증. 실패 시 응답을 직접 보내고 null 반환.
+// 토큰이 아직 설정되지 않았으면 쇼핑몰 아이디·비번(기본 인증)을 보낸 요청만 통과(최초 설정용).
+// 예전 「셋업 모드 무조건 통과」는 2026-12-14 막음 [Infra-#100].
 async function reviewReplyAuth(req, res) {
   const cfg = await getReviewReplyConfig();
-  if (!cfg.token) return cfg;
+  if (!cfg.token) {
+    if (gateCheck(req)) return cfg;
+    res.status(401).json({ error: '리뷰 답글 토큰이 아직 설정되지 않았습니다. 관리자에게 직원 토큰을 받아 확장 프로그램 설정에 넣어주세요.' });
+    return null;
+  }
   const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-  if (token !== cfg.token) {
+  if (!gateEq(token, cfg.token)) {
     res.status(401).json({ error: '토큰이 올바르지 않습니다. 확장 프로그램 설정에서 직원 토큰을 확인해주세요.' });
     return null;
   }
@@ -3089,11 +3134,8 @@ app.get('/api/bulk/config', async (req, res) => {
     for (const row of rows) {
       config[row.key] = row.value;
     }
-    // FTP 비밀번호 마스킹
-    if (config.bulk_ftp_password) {
-      const pw = config.bulk_ftp_password;
-      config.bulk_ftp_password = pw.length > 4 ? '****' + pw.slice(-4) : '****';
-    }
+    // FTP 비밀번호 등 비밀 칸 마스킹 — 끝 4자리도 안 보임 [Infra-#100 2026-12-14]
+    maskConfigSecrets(config);
     res.json(config);
   } catch (e) {
     res.status(500).json({ error: e.message });
