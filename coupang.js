@@ -201,6 +201,7 @@ class CoupangClient {
     // RU=출고중지요청, UC=반품접수, CC=수거완료, PR=입고완료
     // 응답의 receiptStatus는 RETURNS_COMPLETED 등 상세값으로 반환됨
     const statuses = ['UC', 'CC', 'PR'];
+    const failedStatuses = new Set();
 
     // 쿠팡 API는 조회 기간이 7일 초과하면 데이터 누락 → 7일 단위 분할 조회
     const fromMs = new Date(fromDate).getTime();
@@ -235,11 +236,22 @@ class CoupangClient {
         const basePath = `/v2/providers/openapi/apis/api/v4/vendors/${this.vendorId}/returnRequests`;
         const fullPath = `${basePath}?${params.toString()}`;
 
+        // 쿠팡이 가끔 오류를 낸다 → 3번까지 다시 묻는다 (안 그러면 반품완료가 통째로 빠짐, 2026-12-14)
         let data;
-        try {
-          data = await this.apiCall('GET', fullPath);
-        } catch (e) {
-          console.log(`[${this.storeName}] 반품 ${status} 조회: ${e.message.slice(0, 500)}`);
+        let lastErr = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            data = await this.apiCall('GET', fullPath);
+            lastErr = null;
+            break;
+          } catch (e) {
+            lastErr = e;
+            console.log(`[${this.storeName}] 반품 ${status} 조회 실패 ${attempt}/3: ${e.message.slice(0, 500)}`);
+            if (attempt < 3) await this.sleep(1000 * attempt);
+          }
+        }
+        if (lastErr) {
+          failedStatuses.add(status);
           break;
         }
         if (!data || !data.data) break;
@@ -284,6 +296,8 @@ class CoupangClient {
     if (unique.length < allReturns.length) {
       console.log(`[${this.storeName}] 반품 중복 제거: ${allReturns.length}건 → ${unique.length}건`);
     }
+    // 끝내 못 불러온 상태(UC/CC/PR) — 화면에 알리기 위해 배열에 붙여 둔다
+    unique.failedStatuses = [...failedStatuses];
     return unique;
   }
 

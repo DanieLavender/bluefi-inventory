@@ -3441,6 +3441,7 @@
             error.payload = err;
             throw error;
         }
+        window._lastCoupangPartial = res.headers.get('X-Coupang-Partial') || '';
         return res.json();
     }
 
@@ -4406,6 +4407,11 @@
         try {
             const hours = document.getElementById('returnFetchDays').value;
             const items = await api('/api/sync/returnable-items?hours=' + hours);
+            if (window._lastCoupangPartial) {
+                const nm = { UC: '반품접수', CC: '반품완료', PR: '쿠팡확인요청' };
+                const miss = window._lastCoupangPartial.split(',').map(s => nm[s] || s).join(', ');
+                showToast(`쿠팡 ${miss} 목록을 못 불러왔습니다. 불러오기를 다시 눌러 주세요.`, 'error');
+            }
 
             // 전역 저장 (모달에서도 사용)
             window._naverReturnItems = items;

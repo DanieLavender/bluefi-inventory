@@ -1535,6 +1535,9 @@ app.get('/api/sync/returnable-items', async (req, res) => {
         console.log(`[Returnable] 쿠팡 클라이언트 초기화 성공, 반품 조회 시작 (${Math.round(hours/24)}일)...`);
         const coupangReturns = await coupangClient.getReturnRequests(coupangFrom.toISOString(), now.toISOString());
         console.log(`[Returnable] 쿠팡: ${coupangReturns.length}건 감지`);
+        if (coupangReturns.failedStatuses && coupangReturns.failedStatuses.length > 0) {
+          res.set('X-Coupang-Partial', coupangReturns.failedStatuses.join(','));
+        }
         // 쿠팡 반품 API는 이름을 안 준다 → 주문 수집 때 저장해 둔 이름을 주문번호로 찾아 채운다
         let _nameStoreCount;
         try {
