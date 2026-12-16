@@ -195,6 +195,60 @@ class CoupangClient {
 
   // === 반품 조회 ===
 
+  // 한 구간·한 상태를 끝까지(다음 장 포함) 받아 out 에 넣는다. 끝내 실패하면 false.
+  async _fetchReturnWindow(fromIso, toIso, status, out) {
+    const from = this.formatCoupangDate(fromIso);
+    const to = this.formatCoupangDate(toIso);
+    let nextToken = null;
+    do {
+      const params = new URLSearchParams({ createdAtFrom: from, createdAtTo: to, status, maxPerPage: '50' });
+      if (nextToken) params.set('nextToken', nextToken);
+      const fullPath = `/v2/providers/openapi/apis/api/v4/vendors/${this.vendorId}/returnRequests?${params.toString()}`;
+      // 쿠팡이 가끔 오류를 낸다 → 3번까지 다시 묻는다 (2026-12-14)
+      let data;
+      let lastErr = null;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          data = await this.apiCall('GET', fullPath);
+          lastErr = null;
+          break;
+        } catch (e) {
+          lastErr = e;
+          console.log(`[${this.storeName}] 반품 ${status} 조회 실패 ${attempt}/3 (${from}~${to}): ${e.message.slice(0, 300)}`);
+          if (attempt < 3) await this.sleep(1000 * attempt);
+        }
+      }
+      if (lastErr) return false;
+      if (!data || !data.data) return true;
+      const allReturns = out;
+      for (const ret of data.data) {
+        allReturns.push({
+          receiptId: ret.receiptId,
+          orderId: ret.orderId,
+          receiptStatus: ret.receiptStatus || status,
+          releaseStopStatus: ret.releaseStopStatus || '',
+          buyerName: ret.buyerName || ret.ordererName || ret.requesterName || '',
+          // 반품 수거 송장번호 (들어온 상자와 맞춰 보는 용도)
+          returnInvoiceNo: ((ret.returnDeliveryDtos || []).map(d => d && d.deliveryInvoiceNo).filter(Boolean)[0]) || '',
+          returnItems: (ret.returnItems || []).map(item => ({
+            vendorItemId: String(item.vendorItemId || ''),
+            vendorItemName: item.vendorItemName || '',
+            returnQuantity: item.returnQuantity || 1,
+            sellerProductItemName: item.sellerProductItemName || '',
+            _raw: item,
+          })),
+          createdAt: ret.createdAt || '',
+          // 진단용: 응답 칸 이름 + 이름/연락처류 값은 첫 글자만 (개인정보 마스킹)
+          _rawSummary: summarizeRaw(ret),
+        });
+      }
+
+      nextToken = data.nextToken || null;
+      if (nextToken) await this.sleep(150);
+    } while (nextToken);
+    return true;
+  }
+
   async getReturnRequests(fromDate, toDate) {
     const allReturns = [];
     // 쿠팡 반품 상태별 조회 (status 필수, 허용값: RU/CC/PR/UC)
@@ -216,74 +270,23 @@ class CoupangClient {
     }
     console.log(`[${this.storeName}] 반품 조회: ${chunks.length}개 구간 분할 (${Math.round((toMs - fromMs) / 86400000)}일)`);
 
+    const DAY_MS = 24 * 60 * 60 * 1000;
     for (const chunk of chunks) {
-      const from = this.formatCoupangDate(chunk.from);
-      const to = this.formatCoupangDate(chunk.to);
-
-    for (const status of statuses) {
-      let nextToken = null;
-      do {
-        const params = new URLSearchParams({
-          createdAtFrom: from,
-          createdAtTo: to,
-          status,
-          maxPerPage: '50',
-        });
-        if (nextToken) {
-          params.set('nextToken', nextToken);
+      for (const status of statuses) {
+        const ok = await this._fetchReturnWindow(chunk.from, chunk.to, status, allReturns);
+        if (ok) { await this.sleep(100); continue; }
+        // 쿠팡이 7일치를 한 번에 못 내놓고 시간 초과(504)를 낸다 → 하루씩 쪼개 다시 묻는다 (2026-12-16)
+        const cFrom = new Date(chunk.from).getTime();
+        const cTo = new Date(chunk.to).getTime();
+        if (cTo - cFrom <= DAY_MS) { failedStatuses.add(status); continue; }
+        console.log(`[${this.storeName}] 반품 ${status} 7일 조회 실패 → 하루 단위로 다시 조회`);
+        for (let d = cFrom; d < cTo; d += DAY_MS) {
+          const dEnd = Math.min(d + DAY_MS, cTo);
+          const okDay = await this._fetchReturnWindow(new Date(d).toISOString(), new Date(dEnd).toISOString(), status, allReturns);
+          if (!okDay) failedStatuses.add(status);
+          await this.sleep(150);
         }
-
-        const basePath = `/v2/providers/openapi/apis/api/v4/vendors/${this.vendorId}/returnRequests`;
-        const fullPath = `${basePath}?${params.toString()}`;
-
-        // 쿠팡이 가끔 오류를 낸다 → 3번까지 다시 묻는다 (안 그러면 반품완료가 통째로 빠짐, 2026-12-14)
-        let data;
-        let lastErr = null;
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          try {
-            data = await this.apiCall('GET', fullPath);
-            lastErr = null;
-            break;
-          } catch (e) {
-            lastErr = e;
-            console.log(`[${this.storeName}] 반품 ${status} 조회 실패 ${attempt}/3: ${e.message.slice(0, 500)}`);
-            if (attempt < 3) await this.sleep(1000 * attempt);
-          }
-        }
-        if (lastErr) {
-          failedStatuses.add(status);
-          break;
-        }
-        if (!data || !data.data) break;
-
-        for (const ret of data.data) {
-          allReturns.push({
-            receiptId: ret.receiptId,
-            orderId: ret.orderId,
-            receiptStatus: ret.receiptStatus || status,
-            releaseStopStatus: ret.releaseStopStatus || '',
-            buyerName: ret.buyerName || ret.ordererName || ret.requesterName || '',
-            // 반품 수거 송장번호 (들어온 상자와 맞춰 보는 용도)
-            returnInvoiceNo: ((ret.returnDeliveryDtos || []).map(d => d && d.deliveryInvoiceNo).filter(Boolean)[0]) || '',
-            returnItems: (ret.returnItems || []).map(item => ({
-              vendorItemId: String(item.vendorItemId || ''),
-              vendorItemName: item.vendorItemName || '',
-              returnQuantity: item.returnQuantity || 1,
-              sellerProductItemName: item.sellerProductItemName || '',
-              _raw: item,
-            })),
-            createdAt: ret.createdAt || '',
-            // 진단용: 응답 칸 이름 + 이름/연락처류 값은 첫 글자만 (개인정보 마스킹)
-            _rawSummary: summarizeRaw(ret),
-          });
-        }
-
-        nextToken = data.nextToken || null;
-        if (nextToken) await this.sleep(150);
-      } while (nextToken);
-
-      await this.sleep(100);
-    }
+      }
     } // chunk 루프 끝
 
     // receiptId 기준 중복 제거 (여러 status/구간 쿼리에서 같은 건이 반환될 수 있음)
