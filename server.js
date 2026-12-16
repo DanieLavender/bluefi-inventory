@@ -1471,6 +1471,13 @@ app.get('/api/sync/returnable-items', async (req, res) => {
     const now = new Date();
     const from = new Date(now.getTime() - hours * 60 * 60 * 1000);
 
+    // 쿠팡·지그재그는 네이버를 기다리지 않고 지금 바로 부른다 — 결과 정리는 아래에서 순서대로 (2026-12-16)
+    const coupangClientP = initCoupangClient();
+    const coupangReturnsP = coupangClientP.then(c => c ? c.getReturnRequests(from.toISOString(), now.toISOString()) : null);
+    const zigzagClientP = initZigzagClient();
+    const zigzagReturnsP = zigzagClientP.then(z => z ? z.getReturnRequests(new Date(now.getTime() - hours * 2 * 60 * 60 * 1000).toISOString(), now.toISOString()) : null);
+    coupangReturnsP.catch(() => {}); zigzagReturnsP.catch(() => {}); // 네이버가 먼저 실패해도 처리 안 된 오류로 남지 않게
+
     // === 네이버 반품 조회 ===
     const returnableOrders = await scheduler.storeA.getReturnableOrders(from.toISOString(), now.toISOString());
     console.log(`[Returnable] 네이버: ${returnableOrders.length}건 감지 (${hours}시간)`);
@@ -1528,12 +1535,12 @@ app.get('/api/sync/returnable-items', async (req, res) => {
 
     // === 쿠팡 반품 조회 ===
     try {
-      const coupangClient = await initCoupangClient();
+      const coupangClient = await coupangClientP;
       if (coupangClient) {
         // 쿠팡 API는 조회 기간이 길면 데이터 누락 → 동일 기간 사용
         const coupangFrom = new Date(now.getTime() - hours * 60 * 60 * 1000);
         console.log(`[Returnable] 쿠팡 클라이언트 초기화 성공, 반품 조회 시작 (${Math.round(hours/24)}일)...`);
-        const coupangReturns = await coupangClient.getReturnRequests(coupangFrom.toISOString(), now.toISOString());
+        const coupangReturns = await coupangReturnsP;
         console.log(`[Returnable] 쿠팡: ${coupangReturns.length}건 감지`);
         if (coupangReturns.failedStatuses && coupangReturns.failedStatuses.length > 0) {
           res.set('X-Coupang-Partial', coupangReturns.failedStatuses.join(','));
@@ -1698,11 +1705,11 @@ app.get('/api/sync/returnable-items', async (req, res) => {
 
     // === 지그재그 반품 조회 ===
     try {
-      const zigzagClient = await initZigzagClient();
+      const zigzagClient = await zigzagClientP;
       if (zigzagClient) {
         const zigzagFrom = new Date(now.getTime() - hours * 2 * 60 * 60 * 1000);
         console.log(`[Returnable] 지그재그 반품 조회 시작 (${Math.round(hours*2/24)}일)...`);
-        const zigzagReturns = await zigzagClient.getReturnRequests(zigzagFrom.toISOString(), now.toISOString());
+        const zigzagReturns = await zigzagReturnsP;
         console.log(`[Returnable] 지그재그: ${zigzagReturns.length}건 감지`);
 
         for (const ret of zigzagReturns) {

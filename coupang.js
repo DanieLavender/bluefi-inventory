@@ -271,28 +271,28 @@ class CoupangClient {
     console.log(`[${this.storeName}] 반품 조회: ${chunks.length}개 구간 분할 (${Math.round((toMs - fromMs) / 86400000)}일)`);
 
     const DAY_MS = 24 * 60 * 60 * 1000;
-    // 하루 단위 구간을 여러 개 동시에(4개씩) 받는다
+    // 하루 단위 구간을 전부 동시에 받는다 (2026-12-16: 4개씩 → 전부)
     const fetchByDay = async (cFrom, cTo, status) => {
       const days = [];
       for (let d = cFrom; d < cTo; d += DAY_MS) days.push([d, Math.min(d + DAY_MS, cTo)]);
-      for (let i = 0; i < days.length; i += 4) {
-        const oks = await Promise.all(days.slice(i, i + 4).map(([d, e]) =>
-          this._fetchReturnWindow(new Date(d).toISOString(), new Date(e).toISOString(), status, allReturns)));
-        if (oks.includes(false)) failedStatuses.add(status);
-      }
+      const oks = await Promise.all(days.map(([d, e]) =>
+        this._fetchReturnWindow(new Date(d).toISOString(), new Date(e).toISOString(), status, allReturns)));
+      if (oks.includes(false)) failedStatuses.add(status);
     };
-    for (const chunk of chunks) {
+    const fetchStatus = async (chunk, status) => {
       const cFrom = new Date(chunk.from).getTime();
       const cTo = new Date(chunk.to).getTime();
-      for (const status of statuses) {
-        // 반품완료(CC)는 쿠팡이 7일치를 한 번에 못 내놓고 늘 시간 초과(504) → 처음부터 하루씩 (2026-12-16)
-        if (status === 'CC' && cTo - cFrom > DAY_MS) { await fetchByDay(cFrom, cTo, status); continue; }
-        const ok = await this._fetchReturnWindow(chunk.from, chunk.to, status, allReturns);
-        if (ok) { await this.sleep(100); continue; }
-        if (cTo - cFrom <= DAY_MS) { failedStatuses.add(status); continue; }
-        console.log(`[${this.storeName}] 반품 ${status} 7일 조회 실패 → 하루 단위로 다시 조회`);
-        await fetchByDay(cFrom, cTo, status);
-      }
+      // 반품완료(CC)는 쿠팡이 7일치를 한 번에 못 내놓고 늘 시간 초과(504) → 처음부터 하루씩 (2026-12-16)
+      if (status === 'CC' && cTo - cFrom > DAY_MS) return fetchByDay(cFrom, cTo, status);
+      const ok = await this._fetchReturnWindow(chunk.from, chunk.to, status, allReturns);
+      if (ok) return;
+      if (cTo - cFrom <= DAY_MS) { failedStatuses.add(status); return; }
+      console.log(`[${this.storeName}] 반품 ${status} 7일 조회 실패 → 하루 단위로 다시 조회`);
+      await fetchByDay(cFrom, cTo, status);
+    };
+    // 상태(UC·CC·PR)도 서로 기다리지 않고 동시에 (2026-12-16)
+    for (const chunk of chunks) {
+      await Promise.all(statuses.map(status => fetchStatus(chunk, status)));
     } // chunk 루프 끝
 
     // receiptId 기준 중복 제거 (여러 status/구간 쿼리에서 같은 건이 반환될 수 있음)
