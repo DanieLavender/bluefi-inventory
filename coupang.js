@@ -271,21 +271,27 @@ class CoupangClient {
     console.log(`[${this.storeName}] 반품 조회: ${chunks.length}개 구간 분할 (${Math.round((toMs - fromMs) / 86400000)}일)`);
 
     const DAY_MS = 24 * 60 * 60 * 1000;
+    // 하루 단위 구간을 여러 개 동시에(4개씩) 받는다
+    const fetchByDay = async (cFrom, cTo, status) => {
+      const days = [];
+      for (let d = cFrom; d < cTo; d += DAY_MS) days.push([d, Math.min(d + DAY_MS, cTo)]);
+      for (let i = 0; i < days.length; i += 4) {
+        const oks = await Promise.all(days.slice(i, i + 4).map(([d, e]) =>
+          this._fetchReturnWindow(new Date(d).toISOString(), new Date(e).toISOString(), status, allReturns)));
+        if (oks.includes(false)) failedStatuses.add(status);
+      }
+    };
     for (const chunk of chunks) {
+      const cFrom = new Date(chunk.from).getTime();
+      const cTo = new Date(chunk.to).getTime();
       for (const status of statuses) {
+        // 반품완료(CC)는 쿠팡이 7일치를 한 번에 못 내놓고 늘 시간 초과(504) → 처음부터 하루씩 (2026-12-16)
+        if (status === 'CC' && cTo - cFrom > DAY_MS) { await fetchByDay(cFrom, cTo, status); continue; }
         const ok = await this._fetchReturnWindow(chunk.from, chunk.to, status, allReturns);
         if (ok) { await this.sleep(100); continue; }
-        // 쿠팡이 7일치를 한 번에 못 내놓고 시간 초과(504)를 낸다 → 하루씩 쪼개 다시 묻는다 (2026-12-16)
-        const cFrom = new Date(chunk.from).getTime();
-        const cTo = new Date(chunk.to).getTime();
         if (cTo - cFrom <= DAY_MS) { failedStatuses.add(status); continue; }
         console.log(`[${this.storeName}] 반품 ${status} 7일 조회 실패 → 하루 단위로 다시 조회`);
-        for (let d = cFrom; d < cTo; d += DAY_MS) {
-          const dEnd = Math.min(d + DAY_MS, cTo);
-          const okDay = await this._fetchReturnWindow(new Date(d).toISOString(), new Date(dEnd).toISOString(), status, allReturns);
-          if (!okDay) failedStatuses.add(status);
-          await this.sleep(150);
-        }
+        await fetchByDay(cFrom, cTo, status);
       }
     } // chunk 루프 끝
 
